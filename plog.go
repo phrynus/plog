@@ -2,12 +2,14 @@
 // 按大小轮转与 gzip 压缩、异步写入。
 //
 // 本包（核心）不 import 任何第三方包，因此只使用核心功能时不会把 Web 框架
-// 及其依赖链带进二进制。Gin / Fiber / GORM 适配器位于 ginlog、fiberlog、
-// gormlog 子包，需要时按需导入：
+// 及其依赖链带进二进制。Gin / Fiber / GORM 适配器位于 ploggin、plogfiber、
+// ploggorm 子包，数据库持久化位于 plogdb 子包（仅依赖标准库 database/sql），
+// 需要时按需导入：
 //
 //	import (
 //		"github.com/phrynus/plog"
-//		"github.com/phrynus/plog/ginlog"
+//		"github.com/phrynus/plog/ploggin"
+//		"github.com/phrynus/plog/plogdb"
 //	)
 package plog
 
@@ -37,15 +39,15 @@ const (
 	LevelNone               // 用于关闭输出
 )
 
-// LevelNames 级别名称表，包级常量避免每次调用重新分配。
-var LevelNames = [...]string{"DEBUG", "INFO", "WARN", "ERROR", "NONE"}
+// levelNames 级别名称表，包级常量避免每次调用重新分配。
+var levelNames = [...]string{"DEBUG", "INFO", "WARN", "ERROR", "NONE"}
 
 // String 返回级别名称，兼容 fmt.Stringer。
 func (lvl Level) String() string {
 	if lvl > LevelNone {
 		return "UNKNOWN"
 	}
-	return LevelNames[lvl]
+	return levelNames[lvl]
 }
 
 // Int 将级别名称转换为对应的 Level，大小写不敏感：
@@ -62,7 +64,7 @@ func (lvl Level) String() string {
 //	cfg.MinLevel = plog.Int(os.Getenv("LOG_LEVEL"))
 func Int(name string) Level {
 	name = strings.TrimSpace(name)
-	for i, n := range LevelNames {
+	for i, n := range levelNames {
 		if strings.EqualFold(name, n) {
 			return Level(i)
 		}
@@ -105,6 +107,32 @@ type Config struct {
 	MaxBackups int
 }
 
+// Record 是一条日志记录的快照，供 Sink 等扩展输出端使用。
+//
+// Fields 中的 map 只读共享，Sink 如需长期保存应自行复制。
+type Record struct {
+	Time    time.Time
+	Level   Level
+	Tag     string
+	Message string
+	File    string
+	Line    int
+	Fields  map[string]any
+}
+
+// Sink 是日志记录的扩展输出目标（例如数据库、消息队列）。
+//
+// Write 会在后台写入协程中同步调用，实现必须快速返回且不能阻塞；
+// 需要异步、批量或重试时应在 Sink 内部自行处理。
+type Sink interface {
+	Write(rec Record) error
+}
+
+// SinkCloser 是 Sink 的可选接口，若实现则 Log.Close 会调用 Close 释放资源。
+type SinkCloser interface {
+	Close() error
+}
+
 // ──────────────────────────── Log ────────────────────────────
 
 // Log 是日志记录器实例，并发安全。
@@ -121,6 +149,10 @@ type Log struct {
 	closed int32        // 原子标记
 	sub    bool         // 为 true 表示是 Sub 创建的子日志器，Close 不关文件
 
+	// 扩展输出端与结构化字段（子日志器共享 sinks）
+	sinks  *sinkList
+	fields map[string]any
+
 	// 异步模式专用
 	ch   chan *logEntry // 日志条目通道
 	done chan struct{}  // 后台 goroutine 退出信号
@@ -132,12 +164,56 @@ type Log struct {
 
 // logEntry 是一条待写入的日志条目。
 type logEntry struct {
-	Level Level
-	msg   string
-	file  string // 调用文件名（不含路径）
-	line  int    // 调用行号
-	ts    time.Time
-	tag   string
+	Level  Level
+	msg    string
+	file   string // 调用文件名（不含路径）
+	line   int    // 调用行号
+	ts     time.Time
+	tag    string
+	fields map[string]any
+}
+
+// record 生成给 Sink 使用的记录快照。
+func (e *logEntry) record() Record {
+	return Record{
+		Time:    e.ts,
+		Level:   e.Level,
+		Tag:     e.tag,
+		Message: e.msg,
+		File:    e.file,
+		Line:    e.line,
+		Fields:  e.fields,
+	}
+}
+
+// sinkList 保存一组共享的 Sink，支持并发安全地读取快照。
+type sinkList struct {
+	mu    sync.RWMutex
+	sinks []Sink
+}
+
+func (s *sinkList) add(list ...Sink) {
+	if len(list) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sink := range list {
+		if sink != nil {
+			s.sinks = append(s.sinks, sink)
+		}
+	}
+}
+
+func (s *sinkList) snapshot() []Sink {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.sinks) == 0 {
+		return nil
+	}
+	out := make([]Sink, len(s.sinks))
+	copy(out, s.sinks)
+	return out
 }
 
 // ──────────────────────────── 构造函数 ────────────────────────────
@@ -184,10 +260,11 @@ func New(cfg Config) (*Log, error) {
 	}
 
 	l := &Log{
-		cfg:  cfg,
-		file: f,
-		size: fi.Size(),
-		pool: sync.Pool{New: func() any { return &logEntry{} }},
+		cfg:   cfg,
+		file:  f,
+		size:  fi.Size(),
+		sinks: &sinkList{},
+		pool:  sync.Pool{New: func() any { return &logEntry{} }},
 	}
 
 	l.ch = make(chan *logEntry, cfg.BufferSize)
@@ -253,7 +330,19 @@ func (l *Log) Close() error {
 
 	l.cw.Wait()         // 等待所有压缩协程完成
 	l.pruneOldBackups() // 最终清理：此时所有 .gz 均已关闭，可确定删除过期备份
-	return l.file.Close()
+
+	var firstErr error
+	if err := l.file.Close(); err != nil {
+		firstErr = err
+	}
+	for _, sink := range l.sinks.snapshot() {
+		if closer, ok := sink.(SinkCloser); ok {
+			if err := closer.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // SubOption 用于在创建子日志器时覆盖从父日志器继承的配置。
@@ -287,17 +376,61 @@ func (l *Log) Sub(tag string, opts ...SubOption) *Log {
 	}
 
 	return &Log{
-		cfg:  cfg,
-		file: l.file,
-		ch:   l.ch,
-		done: l.done,
-		pool: sync.Pool{New: func() any { return &logEntry{} }},
-		sub:  true,
+		cfg:    cfg,
+		file:   l.file,
+		ch:     l.ch,
+		done:   l.done,
+		pool:   sync.Pool{New: func() any { return &logEntry{} }},
+		sub:    true,
+		sinks:  l.sinks,
+		fields: l.fields,
 	}
 }
 
 // Config 返回日志器当前配置的副本。
 func (l *Log) Config() Config { return l.cfg }
+
+// AddSink 注册一个或多个日志输出目标（如 plogdb.Writer）。
+// Sink 在当前日志器及其 Sub / WithFields 派生的日志器之间共享。
+// 重复注册同一个 Sink 会造成重复输出，需调用方自行避免。
+func (l *Log) AddSink(sinks ...Sink) {
+	if l.sinks == nil {
+		l.sinks = &sinkList{}
+	}
+	l.sinks.add(sinks...)
+}
+
+// WithFields 返回一个附带结构化字段的派生日志器，共享底层文件、异步通道与 Sink。
+// 派生日志器不需要调用 Close，关闭父日志器即可。
+// 传入的 fields 会被复制，重复调用按 key 合并；日志文本格式不受影响，
+// 字段会通过 Record.Fields 传递给 Sink。
+func (l *Log) WithFields(fields map[string]any) *Log {
+	if len(fields) == 0 {
+		return l
+	}
+	merged := make(map[string]any, len(l.fields)+len(fields))
+	for k, v := range l.fields {
+		merged[k] = v
+	}
+	for k, v := range fields {
+		merged[k] = v
+	}
+	return &Log{
+		cfg:    l.cfg,
+		file:   l.file,
+		ch:     l.ch,
+		done:   l.done,
+		pool:   sync.Pool{New: func() any { return &logEntry{} }},
+		sub:    true,
+		sinks:  l.sinks,
+		fields: merged,
+	}
+}
+
+// WithField 是 WithFields 的单字段便捷形式。
+func (l *Log) WithField(key string, value any) *Log {
+	return l.WithFields(map[string]any{key: value})
+}
 
 // ──────────────────── 包级默认日志器（零配置直接用） ────────────────────
 
@@ -329,10 +462,11 @@ func stdInit() *Log {
 	return std
 }
 
-// Default 返回包级默认日志器，首次调用时按默认配置懒加载初始化。
-// 需要把 plog 交给框架适配器（如 ginlog / gormlog）时使用。
+// Default 返回当前现有默认日志器，首次调用时按默认配置懒加载初始化。
+// 需要把 plog 交给框架适配器（如 ploggin / ploggorm）时使用。
 func Default() *Log { return stdInit() }
 
+// SetDefault 设置当前现有默认日志器的配置。
 func SetDefault(cfg Config) {
 	stdOnce.Do(func() {
 		var err error
@@ -374,11 +508,6 @@ func Close() {
 	}
 }
 
-// Sub 创建一个共享底层资源但使用不同 tag 的子日志器。
-func Sub(tag string, opts ...SubOption) *Log {
-	return stdInit().Sub(tag, opts...)
-}
-
 // ──────────────────────────── 异步 goroutine ────────────────────────────
 
 // run 是异步模式的后台写入协程。
@@ -400,6 +529,7 @@ func (l *Log) run() {
 				return
 			}
 			l.process(e)
+			e.fields = nil
 			l.pool.Put(e)
 		case <-ticker.C:
 			l.mu.Lock()
@@ -409,10 +539,9 @@ func (l *Log) run() {
 	}
 }
 
-// process 处理一条日志（加锁、写文件、写控制台、必要时轮转）。
+// process 处理一条日志（写文件、写控制台、必要时轮转，并分发给 Sink）。
 func (l *Log) process(e *logEntry) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	// 直接写入文件缓冲区，避免构造中间字符串
 	l.formatTo(&l.buf, e)
@@ -427,6 +556,17 @@ func (l *Log) process(e *logEntry) {
 	if l.buf.Len() >= 4096 || l.sub {
 		l.flush()
 	}
+	l.mu.Unlock()
+
+	// 锁外分发给扩展输出端，避免 Sink 阻塞或回调引发死锁。
+	if sinks := l.sinks.snapshot(); len(sinks) > 0 {
+		rec := e.record()
+		for _, sink := range sinks {
+			if err := sink.Write(rec); err != nil {
+				fmt.Fprintf(os.Stderr, "log: sink write error: %v\n", err)
+			}
+		}
+	}
 }
 
 // formatTo 将一条日志格式化为 [TAG][2006/01/02 15:04:05.000][Level] file:line message 写入 buf（不含换行）。
@@ -438,7 +578,7 @@ func (l *Log) formatTo(b *bytes.Buffer, e *logEntry) {
 	b.WriteString("][")
 	appendTime(b, e.ts, true)
 	b.WriteString("][")
-	b.WriteString(LevelNames[e.Level])
+	b.WriteString(levelNames[e.Level])
 	b.WriteByte(']')
 	if e.file != "" {
 		b.WriteByte(' ')
@@ -514,7 +654,7 @@ func (l *Log) writeConsole(e *logEntry) {
 		b.WriteString("][")
 		appendTime(b, e.ts, false)
 		b.WriteString("][")
-		b.WriteString(LevelNames[e.Level])
+		b.WriteString(levelNames[e.Level])
 		b.WriteByte(']')
 		if e.file != "" {
 			b.WriteByte(' ')
@@ -555,7 +695,7 @@ func (l *Log) writeConsole(e *logEntry) {
 	}
 	appendAnsi(b, bg, cWhite)
 	b.WriteByte('[')
-	b.WriteString(LevelNames[e.Level])
+	b.WriteString(levelNames[e.Level])
 	b.WriteByte(']')
 	b.WriteString(ansiReset)
 
@@ -736,6 +876,7 @@ func (l *Log) log(Level Level, format string, args ...any) {
 	entry.line = 0
 	entry.ts = time.Now()
 	entry.tag = l.cfg.Tag
+	entry.fields = l.fields
 
 	// 获取调用位置（文件与行号分开存，延迟到写盘时再拼接，避免此处产生字符串分配）
 	if l.cfg.FileLine {
@@ -749,13 +890,13 @@ func (l *Log) log(Level Level, format string, args ...any) {
 	l.sendEntry(entry)
 }
 
-// ModulePath 是本库的模块路径，用于识别并跳过库内部栈帧。
-const ModulePath = "github.com/phrynus/plog"
+// modulePath 是本库的模块路径，用于识别并跳过库内部栈帧。
+const modulePath = "github.com/phrynus/plog"
 
 // inThisModule 判断函数完整名是否属于本库（含核心包与各框架适配子包）。
-// 形如 github.com/phrynus/plog.(*Log).log 或 github.com/phrynus/plog/ginlog.Log.func1。
+// 形如 github.com/phrynus/plog.(*Log).log 或 github.com/phrynus/plog/ploggin.Log.func1。
 func inThisModule(fn string) bool {
-	return strings.HasPrefix(fn, ModulePath+".") || strings.HasPrefix(fn, ModulePath+"/")
+	return strings.HasPrefix(fn, modulePath+".") || strings.HasPrefix(fn, modulePath+"/")
 }
 
 // callerLocation 返回真实调用方的文件名（不含路径）与行号。

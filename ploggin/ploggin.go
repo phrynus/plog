@@ -1,4 +1,4 @@
-// Package ginlog 提供把 plog 接入 Gin 的中间件。
+// Package ploggin 提供把 plog 接入 Gin 的中间件。
 //
 // 这是一个可选子包：只有真正 import 它时，gin 才会被编译进二进制；
 // 只使用 plog 核心日志功能的项目不会被引入任何第三方依赖。
@@ -6,12 +6,12 @@
 // 使用示例：
 //
 //	r := gin.New()
-//	r.Use(ginlog.Log(myLog), ginlog.Recovery(myLog))
+//	r.Use(ploggin.Log(myLog), ploggin.Recovery(myLog))
 //
 // 或使用 plog 的默认日志器：
 //
-//	r.Use(ginlog.LogDefault(), ginlog.RecoveryDefault())
-package ginlog
+//	r.Use(ploggin.Log(plog.Default()), ploggin.Recovery(plog.Default()))
+package ploggin
 
 import (
 	"time"
@@ -54,9 +54,6 @@ func Log(l *plog.Log) gin.HandlerFunc {
 	}
 }
 
-// LogDefault 等价于 Log(plog.Default())，使用 plog 的包级默认日志器。
-func LogDefault() gin.HandlerFunc { return Log(plog.Default()) }
-
 // Recovery 返回一个 Gin 中间件，捕获 panic 并记入 l。
 func Recovery(l *plog.Log) gin.HandlerFunc {
 	sub := l.Sub("GIN", plog.WithFileLine(false))
@@ -74,6 +71,3 @@ func Recovery(l *plog.Log) gin.HandlerFunc {
 		c.Next()
 	}
 }
-
-// RecoveryDefault 等价于 Recovery(plog.Default())，使用 plog 的包级默认日志器。
-func RecoveryDefault() gin.HandlerFunc { return Recovery(plog.Default()) }

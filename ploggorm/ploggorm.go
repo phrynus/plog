@@ -1,4 +1,4 @@
-// Package gormlog 提供把 plog 接入 GORM 的日志适配器。
+// Package ploggorm 提供把 plog 接入 GORM 的日志适配器。
 //
 // 这是一个可选子包：只有真正 import 它时，gorm（及其依赖链）才会被编译进二进制；
 // 只使用 plog 核心日志功能的项目不会被引入任何第三方依赖。
@@ -6,15 +6,15 @@
 // 使用示例：
 //
 //	db, _ := gorm.Open(sqlite.Open("test.db"), &gorm.Config{
-//		Logger: gormlog.New(myLog),
+//		Logger: ploggorm.New(myLog),
 //	})
 //
 // 或使用 plog 的默认日志器：
 //
 //	db, _ := gorm.Open(sqlite.Open("test.db"), &gorm.Config{
-//		Logger: gormlog.NewDefault(),
+//		Logger: ploggorm.New(plog.Default()),
 //	})
-package gormlog
+package ploggorm
 
 import (
 	"context"
@@ -64,8 +64,8 @@ func New(l *plog.Log) *Logger {
 	}
 }
 
-// NewDefault 等价于 New(plog.Default())，使用 plog 的包级默认日志器。
-func NewDefault() *Logger { return New(plog.Default()) }
+// modulePath 是本库的模块路径，用于识别并跳过库内部栈帧。
+const modulePath = "github.com/phrynus/plog"
 
 // LogMode 设置日志级别（实现 gormLog.Interface）。
 // 返回副本，不影响原实例。
@@ -135,8 +135,8 @@ func (g *Logger) callerInfo() string {
 			return ""
 		}
 		if strings.Contains(fr.File, "gorm.io/") ||
-			strings.HasPrefix(fr.Function, plog.ModulePath+"/") ||
-			strings.HasPrefix(fr.Function, plog.ModulePath+".") {
+			strings.HasPrefix(fr.Function, modulePath+"/") ||
+			strings.HasPrefix(fr.Function, modulePath+".") {
 			continue
 		}
 		return fmt.Sprintf("%s:%d", shortFile(fr.File), fr.Line)

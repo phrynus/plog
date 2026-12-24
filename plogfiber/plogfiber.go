@@ -1,4 +1,4 @@
-// Package fiberlog 提供把 plog 接入 Fiber 的中间件。
+// Package plogfiber 提供把 plog 接入 Fiber 的中间件。
 //
 // 这是一个可选子包：只有真正 import 它时，fiber（及其 fasthttp / quic-go 依赖链）
 // 才会被编译进二进制；只使用 plog 核心日志功能的项目不会被引入任何第三方依赖。
@@ -6,12 +6,12 @@
 // 使用示例：
 //
 //	app := fiber.New()
-//	app.Use(fiberlog.Log(myLog), fiberlog.Recovery(myLog))
+//	app.Use(plogfiber.Log(myLog), plogfiber.Recovery(myLog))
 //
 // 或使用 plog 的默认日志器：
 //
-//	app.Use(fiberlog.LogDefault(), fiberlog.RecoveryDefault())
-package fiberlog
+//	app.Use(plogfiber.Log(plog.Default()), plogfiber.Recovery(plog.Default()))
+package plogfiber
 
 import (
 	"time"
@@ -60,9 +60,6 @@ func Log(l *plog.Log) fiber.Handler {
 	}
 }
 
-// LogDefault 等价于 Log(plog.Default())，使用 plog 的包级默认日志器。
-func LogDefault() fiber.Handler { return Log(plog.Default()) }
-
 // Recovery 返回一个 Fiber 中间件，捕获 panic 并记入 l。
 func Recovery(l *plog.Log) fiber.Handler {
 	sub := l.Sub("FIBER", plog.WithFileLine(false))
@@ -80,6 +77,3 @@ func Recovery(l *plog.Log) fiber.Handler {
 		return c.Next()
 	}
 }
-
-// RecoveryDefault 等价于 Recovery(plog.Default())，使用 plog 的包级默认日志器。
-func RecoveryDefault() fiber.Handler { return Recovery(plog.Default()) }
