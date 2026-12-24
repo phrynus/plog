@@ -27,7 +27,11 @@ import (
 //
 // 中间件运行在框架调用链内部，file:line 只会指向 fiber 内部实现，
 // 因此子日志器关闭 FileLine（同时省去每个请求一次栈回溯）。
+// l 为 nil 时使用 plog.Default()。
 func Log(l *plog.Log) fiber.Handler {
+	if l == nil {
+		l = plog.Default()
+	}
 	sub := l.Sub("FIBER", plog.WithFileLine(false))
 
 	return func(c fiber.Ctx) error {
@@ -61,7 +65,11 @@ func Log(l *plog.Log) fiber.Handler {
 }
 
 // Recovery 返回一个 Fiber 中间件，捕获 panic 并记入 l。
+// l 为 nil 时使用 plog.Default()。
 func Recovery(l *plog.Log) fiber.Handler {
+	if l == nil {
+		l = plog.Default()
+	}
 	sub := l.Sub("FIBER", plog.WithFileLine(false))
 
 	return func(c fiber.Ctx) error {

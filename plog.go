@@ -3,13 +3,11 @@
 //
 // 本包（核心）不 import 任何第三方包，因此只使用核心功能时不会把 Web 框架
 // 及其依赖链带进二进制。Gin / Fiber / GORM 适配器位于 ploggin、plogfiber、
-// ploggorm 子包，数据库持久化位于 plogdb 子包（仅依赖标准库 database/sql），
-// 需要时按需导入：
+// ploggorm 子包，需要时按需导入：
 //
 //	import (
 //		"github.com/phrynus/plog"
 //		"github.com/phrynus/plog/ploggin"
-//		"github.com/phrynus/plog/plogdb"
 //	)
 package plog
 
@@ -96,7 +94,7 @@ type Config struct {
 	Tag string
 
 	// BufferSize 异步模式下 channel 缓冲区大小，默认 4096。
-	// 缓冲区满时写入方会短暂阻塞，极端情况下丢弃日志（非阻塞发送兜底）。
+	// 缓冲区满时新日志会被丢弃（非阻塞发送）。
 	BufferSize int
 
 	// Compress 是否在轮转后自动 gzip 压缩旧日志文件，默认 false。
@@ -105,11 +103,16 @@ type Config struct {
 	// MaxBackups 保留的压缩日志文件最大数量，超过部分会被自动删除，默认 5。
 	// 仅在 Compress 为 true 时生效。
 	MaxBackups int
+
+	// Receipt 日志写入回执，默认 nil（不回调）。
+	// 每次文件缓冲区实际写入磁盘后，会把本次写入的日志记录数组回调给它；
+	// 也可在运行时通过 Log.AttachReceipt 额外挂载。
+	Receipt Receipt
 }
 
-// Record 是一条日志记录的快照，供 Sink 等扩展输出端使用。
+// Record 是一条日志记录的快照，供写入回执与 Sink 使用。
 //
-// Fields 中的 map 只读共享，Sink 如需长期保存应自行复制。
+// Fields 中的 map 只读共享，Receipt 或 Sink 如需长期保存应自行复制。
 type Record struct {
 	Time    time.Time
 	Level   Level
@@ -119,6 +122,13 @@ type Record struct {
 	Line    int
 	Fields  map[string]any
 }
+
+// Receipt 是日志写入回执：每次文件缓冲区实际写入磁盘后，
+// 会把本次写入的日志记录数组回调给它。
+//
+// 回执在后台写入协程中同步调用，需快速返回且不要阻塞或回调 Log 的方法。
+// records 由库传入，回调返回后不会被库改写，但也不应被回调修改。
+type Receipt func(records []Record)
 
 // Sink 是日志记录的扩展输出目标（例如数据库、消息队列）。
 //
@@ -133,6 +143,11 @@ type SinkCloser interface {
 	Close() error
 }
 
+// SinkFlusher 是 Sink 的可选接口，若实现则 Log.Flush 会调用 Flush 刷新其内部缓冲。
+type SinkFlusher interface {
+	Flush() error
+}
+
 // ──────────────────────────── Log ────────────────────────────
 
 // Log 是日志记录器实例，并发安全。
@@ -143,20 +158,24 @@ type Log struct {
 	cfg    Config
 	mu     sync.Mutex
 	file   *os.File
-	buf    bytes.Buffer // 文件写入缓冲区
-	cbuf   bytes.Buffer // 控制台输出缓冲区（writeConsole 复用，避免每行分配）
-	size   int64        // 当前文件已写入字节数（近似）
-	closed int32        // 原子标记
-	sub    bool         // 为 true 表示是 Sub 创建的子日志器，Close 不关文件
+	buf    bytes.Buffer  // 文件写入缓冲区
+	cbuf   bytes.Buffer  // 控制台输出缓冲区（writeConsole 复用，避免每行分配）
+	size   int64         // 当前文件已写入字节数（近似）
+	closed *int32        // 原子关闭标记（派生日志器共享）
+	sendMu *sync.RWMutex // 协调发送与关闭 channel（派生日志器共享）
+	sub    bool          // 为 true 表示是 Sub 创建的子日志器，Close 不关文件
 
-	// 扩展输出端与结构化字段（子日志器共享 sinks）
-	sinks  *sinkList
-	fields map[string]any
+	// 扩展输出端、结构化字段与写入回执（子日志器共享 sinks/receipt）
+	sinks   *sinkList
+	fields  map[string]any
+	receipt *receiptBox
+	pending []Record // 待回执的本批已写入记录，仅父日志器使用（受 mu 保护）
 
 	// 异步模式专用
-	ch   chan *logEntry // 日志条目通道
-	done chan struct{}  // 后台 goroutine 退出信号
-	pool sync.Pool      // logEntry 对象池
+	ch      chan *logEntry     // 日志条目通道
+	flushCh chan chan struct{} // Flush 请求通道（派生日志器共享）
+	done    chan struct{}      // 后台 goroutine 退出信号
+	pool    *sync.Pool         // logEntry 对象池（派生日志器共享）
 
 	// 压缩协程追踪
 	cw sync.WaitGroup
@@ -186,10 +205,11 @@ func (e *logEntry) record() Record {
 	}
 }
 
-// sinkList 保存一组共享的 Sink，支持并发安全地读取快照。
+// sinkList 保存一组共享的 Sink。读取路径零分配且无锁：
+// add 极少发生，写入时构造新的不可变切片并原子替换。
 type sinkList struct {
-	mu    sync.RWMutex
-	sinks []Sink
+	mu  sync.Mutex
+	ptr atomic.Pointer[[]Sink]
 }
 
 func (s *sinkList) add(list ...Sink) {
@@ -198,22 +218,56 @@ func (s *sinkList) add(list ...Sink) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	var cur []Sink
+	if p := s.ptr.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]Sink, len(cur), len(cur)+len(list))
+	copy(next, cur)
 	for _, sink := range list {
 		if sink != nil {
-			s.sinks = append(s.sinks, sink)
+			next = append(next, sink)
 		}
 	}
+	s.ptr.Store(&next)
 }
 
-func (s *sinkList) snapshot() []Sink {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.sinks) == 0 {
-		return nil
+func (s *sinkList) list() []Sink {
+	if p := s.ptr.Load(); p != nil {
+		return *p
 	}
-	out := make([]Sink, len(s.sinks))
-	copy(out, s.sinks)
-	return out
+	return nil
+}
+
+func newEntryPool() *sync.Pool {
+	return &sync.Pool{New: func() any { return &logEntry{} }}
+}
+
+// receiptBox 以原子方式保存回执，支持运行时安全挂载或清除。
+type receiptBox struct {
+	fn atomic.Pointer[Receipt]
+}
+
+func newReceiptBox(fn Receipt) *receiptBox {
+	b := &receiptBox{}
+	b.set(fn)
+	return b
+}
+
+func (b *receiptBox) set(fn Receipt) {
+	if fn == nil {
+		b.fn.Store(nil)
+		return
+	}
+	b.fn.Store(&fn)
+}
+
+func (b *receiptBox) get() Receipt {
+	if p := b.fn.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // ──────────────────────────── 构造函数 ────────────────────────────
@@ -221,6 +275,10 @@ func (s *sinkList) snapshot() []Sink {
 // New 根据配置创建一个 Log 并打开日志文件。
 // 文件所在目录会自动创建。
 func New(cfg Config) (*Log, error) {
+	if cfg.Filename == "" {
+		return nil, fmt.Errorf("log: Filename 不能为空")
+	}
+
 	// 应用文档约定的默认值。
 	// 注意：Go 零值无法区分“未设置”与显式传入 0/false，这里统一按文档默认覆盖，
 	// 因此无法通过零值显式关闭 Color / FileLine，也无法把 StdoutLevel 设为 DEBUG。
@@ -260,14 +318,18 @@ func New(cfg Config) (*Log, error) {
 	}
 
 	l := &Log{
-		cfg:   cfg,
-		file:  f,
-		size:  fi.Size(),
-		sinks: &sinkList{},
-		pool:  sync.Pool{New: func() any { return &logEntry{} }},
+		cfg:     cfg,
+		file:    f,
+		size:    fi.Size(),
+		closed:  new(int32),
+		sendMu:  new(sync.RWMutex),
+		sinks:   &sinkList{},
+		receipt: newReceiptBox(cfg.Receipt),
+		pool:    newEntryPool(),
 	}
 
 	l.ch = make(chan *logEntry, cfg.BufferSize)
+	l.flushCh = make(chan chan struct{})
 	l.done = make(chan struct{})
 	go l.run()
 
@@ -277,35 +339,65 @@ func New(cfg Config) (*Log, error) {
 // ──────────────────────────── 公开方法 ────────────────────────────
 
 // Debug 记录 DEBUG 级别日志。
-func (l *Log) Debug(args ...any) { l.log(LevelDebug, "", args...) }
+func (l *Log) Debug(args ...any) { l.log(LevelDebug, "", args) }
 
 // Debugf 记录 DEBUG 级别格式化日志。
-func (l *Log) Debugf(format string, args ...any) { l.log(LevelDebug, format, args...) }
+func (l *Log) Debugf(format string, args ...any) { l.log(LevelDebug, format, args) }
 
 // Info 记录 INFO 级别日志。
-func (l *Log) Info(args ...any) { l.log(LevelInfo, "", args...) }
+func (l *Log) Info(args ...any) { l.log(LevelInfo, "", args) }
 
 // Infof 记录 INFO 级别格式化日志。
-func (l *Log) Infof(format string, args ...any) { l.log(LevelInfo, format, args...) }
+func (l *Log) Infof(format string, args ...any) { l.log(LevelInfo, format, args) }
 
 // Warn 记录 WARN 级别日志。
-func (l *Log) Warn(args ...any) { l.log(LevelWarn, "", args...) }
+func (l *Log) Warn(args ...any) { l.log(LevelWarn, "", args) }
 
 // Warnf 记录 WARN 级别格式化日志。
-func (l *Log) Warnf(format string, args ...any) { l.log(LevelWarn, format, args...) }
+func (l *Log) Warnf(format string, args ...any) { l.log(LevelWarn, format, args) }
 
 // Error 记录 ERROR 级别日志。
-func (l *Log) Error(args ...any) { l.log(LevelError, "", args...) }
+func (l *Log) Error(args ...any) { l.log(LevelError, "", args) }
 
 // Errorf 记录 ERROR 级别格式化日志。
-func (l *Log) Errorf(format string, args ...any) { l.log(LevelError, format, args...) }
+func (l *Log) Errorf(format string, args ...any) { l.log(LevelError, format, args) }
 
-// Flush 强制将缓冲区内容写入磁盘。同步模式可直接调用；
-// 异步模式会触发后台刷新（不保证调用返回时已完成落盘）。
+// Flush 将此前产生的日志刷新到底层输出：等待并处理已排队的日志条目，
+// 将文件缓冲区写入磁盘并触发写入回执，再调用实现了 SinkFlusher 的 Sink.Flush。
+// Sink.Flush 的错误由 Sink 自行上报。
 func (l *Log) Flush() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.flush()
+	if l.flushCh == nil || l.done == nil {
+		return
+	}
+	ack := make(chan struct{})
+	select {
+	case l.flushCh <- ack:
+	case <-l.done:
+		return
+	}
+	<-ack
+}
+
+// flushSinks 调用所有实现了 SinkFlusher 的输出端刷新缓冲。
+func (l *Log) flushSinks() {
+	if l.sinks == nil {
+		return
+	}
+	for _, sink := range l.sinks.list() {
+		if flusher, ok := sink.(SinkFlusher); ok {
+			_ = flusher.Flush()
+		}
+	}
+}
+
+// deliverReceipt 将本次写入的日志数组回调给当前挂载的回执。
+func (l *Log) deliverReceipt(records []Record) {
+	if len(records) == 0 || l.receipt == nil {
+		return
+	}
+	if fn := l.receipt.get(); fn != nil {
+		fn(records)
+	}
 }
 
 // Close 关闭日志器，刷新缓冲区并关闭文件。
@@ -315,18 +407,18 @@ func (l *Log) Close() error {
 	if l.sub {
 		return nil
 	}
-	if !atomic.CompareAndSwapInt32(&l.closed, 0, 1) {
+	if !atomic.CompareAndSwapInt32(l.closed, 0, 1) {
 		return nil
 	}
 
+	l.sendMu.Lock()
 	if l.ch != nil {
 		close(l.ch)
-		<-l.done // 等待后台 goroutine 退出
 	}
-
-	l.mu.Lock()
-	l.flush()
-	l.mu.Unlock()
+	l.sendMu.Unlock()
+	if l.done != nil {
+		<-l.done // 等待后台 goroutine 退出（退出前已完成刷新与回执）
+	}
 
 	l.cw.Wait()         // 等待所有压缩协程完成
 	l.pruneOldBackups() // 最终清理：此时所有 .gz 均已关闭，可确定删除过期备份
@@ -335,10 +427,12 @@ func (l *Log) Close() error {
 	if err := l.file.Close(); err != nil {
 		firstErr = err
 	}
-	for _, sink := range l.sinks.snapshot() {
-		if closer, ok := sink.(SinkCloser); ok {
-			if err := closer.Close(); err != nil && firstErr == nil {
-				firstErr = err
+	if l.sinks != nil {
+		for _, sink := range l.sinks.list() {
+			if closer, ok := sink.(SinkCloser); ok {
+				if err := closer.Close(); err != nil && firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 	}
@@ -361,36 +455,55 @@ func WithFileLine(v bool) SubOption {
 //
 //	sub := l.Sub("GORM", WithFileLine(false))
 func (l *Log) Sub(tag string, opts ...SubOption) *Log {
-	cfg := Config{
-		Filename:    l.cfg.Filename,
-		MaxSize:     l.cfg.MaxSize,
-		MinLevel:    l.cfg.MinLevel,
-		StdoutLevel: l.cfg.StdoutLevel,
-		Color:       l.cfg.Color,
-		FileLine:    l.cfg.FileLine,
-		Tag:         tag,
-		MaxBackups:  l.cfg.MaxBackups,
-	}
+	cfg := l.cfg
+	cfg.Tag = tag
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-
-	return &Log{
-		cfg:    cfg,
-		file:   l.file,
-		ch:     l.ch,
-		done:   l.done,
-		pool:   sync.Pool{New: func() any { return &logEntry{} }},
-		sub:    true,
-		sinks:  l.sinks,
-		fields: l.fields,
-	}
+	return l.derive(cfg, l.fields)
 }
 
 // Config 返回日志器当前配置的副本。
 func (l *Log) Config() Config { return l.cfg }
 
-// AddSink 注册一个或多个日志输出目标（如 plogdb.Writer）。
+// derive 基于当前日志器创建共享底层资源的派生日志器（Sub / WithFields 共用）。
+func (l *Log) derive(cfg Config, fields map[string]any) *Log {
+	sinks := l.sinks
+	if sinks == nil {
+		sinks = &sinkList{}
+	}
+	receipt := l.receipt
+	if receipt == nil {
+		receipt = newReceiptBox(nil)
+	}
+	return &Log{
+		cfg:     cfg,
+		file:    l.file,
+		ch:      l.ch,
+		flushCh: l.flushCh,
+		done:    l.done,
+		pool:    l.pool,
+		closed:  l.closed,
+		sendMu:  l.sendMu,
+		sub:     true,
+		sinks:   sinks,
+		receipt: receipt,
+		fields:  fields,
+	}
+}
+
+// AttachReceipt 挂载或替换日志写入回执；传入 nil 可清除回执。
+// 每次文件缓冲区实际写入后，本次写入的日志记录数组会回调给回执。
+// 回执在后台写入协程中同步调用，需快速返回且不要回调 Log 的方法。
+// 回执在 Sub / WithFields 派生的日志器之间共享。
+func (l *Log) AttachReceipt(receipt Receipt) {
+	if l.receipt == nil {
+		l.receipt = newReceiptBox(nil)
+	}
+	l.receipt.set(receipt)
+}
+
+// AddSink 注册一个或多个日志输出目标。
 // Sink 在当前日志器及其 Sub / WithFields 派生的日志器之间共享。
 // 重复注册同一个 Sink 会造成重复输出，需调用方自行避免。
 func (l *Log) AddSink(sinks ...Sink) {
@@ -400,10 +513,10 @@ func (l *Log) AddSink(sinks ...Sink) {
 	l.sinks.add(sinks...)
 }
 
-// WithFields 返回一个附带结构化字段的派生日志器，共享底层文件、异步通道与 Sink。
+// WithFields 返回一个附带结构化字段的派生日志器，共享底层文件、异步通道、Sink 与回执。
 // 派生日志器不需要调用 Close，关闭父日志器即可。
 // 传入的 fields 会被复制，重复调用按 key 合并；日志文本格式不受影响，
-// 字段会通过 Record.Fields 传递给 Sink。
+// 字段会通过 Record.Fields 传递给 Sink 与 Receipt。
 func (l *Log) WithFields(fields map[string]any) *Log {
 	if len(fields) == 0 {
 		return l
@@ -415,16 +528,7 @@ func (l *Log) WithFields(fields map[string]any) *Log {
 	for k, v := range fields {
 		merged[k] = v
 	}
-	return &Log{
-		cfg:    l.cfg,
-		file:   l.file,
-		ch:     l.ch,
-		done:   l.done,
-		pool:   sync.Pool{New: func() any { return &logEntry{} }},
-		sub:    true,
-		sinks:  l.sinks,
-		fields: merged,
-	}
+	return l.derive(l.cfg, merged)
 }
 
 // WithField 是 WithFields 的单字段便捷形式。
@@ -478,28 +582,31 @@ func SetDefault(cfg Config) {
 }
 
 // Debug 包级快捷函数，自动使用默认日志器（懒加载，零配置）。
-func Debug(args ...any) { stdInit().log(LevelDebug, "", args...) }
+func Debug(args ...any) { stdInit().log(LevelDebug, "", args) }
 
 // Debugf 包级快捷函数。
-func Debugf(format string, args ...any) { stdInit().log(LevelDebug, format, args...) }
+func Debugf(format string, args ...any) { stdInit().log(LevelDebug, format, args) }
 
 // Info 包级快捷函数。
-func Info(args ...any) { stdInit().log(LevelInfo, "", args...) }
+func Info(args ...any) { stdInit().log(LevelInfo, "", args) }
 
 // Infof 包级快捷函数。
-func Infof(format string, args ...any) { stdInit().log(LevelInfo, format, args...) }
+func Infof(format string, args ...any) { stdInit().log(LevelInfo, format, args) }
 
 // Warn 包级快捷函数。
-func Warn(args ...any) { stdInit().log(LevelWarn, "", args...) }
+func Warn(args ...any) { stdInit().log(LevelWarn, "", args) }
 
 // Warnf 包级快捷函数。
-func Warnf(format string, args ...any) { stdInit().log(LevelWarn, format, args...) }
+func Warnf(format string, args ...any) { stdInit().log(LevelWarn, format, args) }
 
 // Error 包级快捷函数。
-func Error(args ...any) { stdInit().log(LevelError, "", args...) }
+func Error(args ...any) { stdInit().log(LevelError, "", args) }
 
 // Errorf 包级快捷函数。
-func Errorf(format string, args ...any) { stdInit().log(LevelError, format, args...) }
+func Errorf(format string, args ...any) { stdInit().log(LevelError, format, args) }
+
+// AttachReceipt 为包级默认日志器挂载写入回执。
+func AttachReceipt(receipt Receipt) { stdInit().AttachReceipt(receipt) }
 
 // Close 关闭默认日志器。
 func Close() {
@@ -522,25 +629,81 @@ func (l *Log) run() {
 		select {
 		case e, ok := <-l.ch:
 			if !ok {
-				// channel 已关闭，最后刷新
-				l.mu.Lock()
-				l.flush()
-				l.mu.Unlock()
+				l.flushAll()
 				return
 			}
-			l.process(e)
-			e.fields = nil
-			l.pool.Put(e)
+			l.handleEntry(e)
+		case ack := <-l.flushCh:
+			// 先处理完此前已入队的日志，再统一刷新文件与 Sink。
+			if !l.drainQueue() {
+				l.flushAll()
+				close(ack)
+				return
+			}
+			l.flushAll()
+			close(ack)
 		case <-ticker.C:
-			l.mu.Lock()
-			l.flush()
-			l.mu.Unlock()
+			l.flushFile()
 		}
 	}
 }
 
-// process 处理一条日志（写文件、写控制台、必要时轮转，并分发给 Sink）。
+// handleEntry 处理一条日志并回收日志条目对象。
+func (l *Log) handleEntry(e *logEntry) {
+	l.process(e)
+	l.putEntry(e)
+}
+
+// putEntry 清理敏感引用后回收日志条目。
+func (l *Log) putEntry(e *logEntry) {
+	e.msg = ""
+	e.file = ""
+	e.tag = ""
+	e.fields = nil
+	l.pool.Put(e)
+}
+
+// drainQueue 处理通道中当前已排队的日志；若通道已关闭返回 false。
+// 最多处理快照长度的记录，避免持续高并发写入导致 Flush 饥饿。
+func (l *Log) drainQueue() bool {
+	n := len(l.ch)
+	for i := 0; i < n; i++ {
+		select {
+		case e, ok := <-l.ch:
+			if !ok {
+				return false
+			}
+			l.handleEntry(e)
+		default:
+			return true
+		}
+	}
+	return true
+}
+
+// flushFile 刷新文件缓冲区并触发本批写入回执，不刷新 Sink。
+func (l *Log) flushFile() {
+	l.mu.Lock()
+	flushed := l.flush()
+	l.mu.Unlock()
+	l.deliverReceipt(flushed)
+}
+
+// flushAll 刷新文件缓冲区、触发写入回执并刷新所有扩展输出端。
+func (l *Log) flushAll() {
+	l.flushFile()
+	l.flushSinks()
+}
+
+// process 处理一条日志（写文件、写控制台、必要时轮转，并触发回执与 Sink）。
 func (l *Log) process(e *logEntry) {
+	var rec Record
+	hasRec := false
+	if l.receipt != nil && l.receipt.get() != nil {
+		rec = e.record()
+		hasRec = true
+	}
+
 	l.mu.Lock()
 
 	// 直接写入文件缓冲区，避免构造中间字符串
@@ -552,15 +715,27 @@ func (l *Log) process(e *logEntry) {
 		l.writeConsole(e)
 	}
 
+	if hasRec {
+		l.pending = append(l.pending, rec)
+	}
+
 	// 条件刷新 写缓冲区超过 4KB、或是子日志器同步模式时刷新。
+	var flushed []Record
 	if l.buf.Len() >= 4096 || l.sub {
-		l.flush()
+		flushed = l.flush()
 	}
 	l.mu.Unlock()
 
-	// 锁外分发给扩展输出端，避免 Sink 阻塞或回调引发死锁。
-	if sinks := l.sinks.snapshot(); len(sinks) > 0 {
-		rec := e.record()
+	// 锁外触发回执与 Sink，避免回调阻塞或回调 Log 引发死锁。
+	l.deliverReceipt(flushed)
+
+	if l.sinks == nil {
+		return
+	}
+	if sinks := l.sinks.list(); len(sinks) > 0 {
+		if !hasRec {
+			rec = e.record()
+		}
 		for _, sink := range sinks {
 			if err := sink.Write(rec); err != nil {
 				fmt.Fprintf(os.Stderr, "log: sink write error: %v\n", err)
@@ -614,16 +789,25 @@ func appendTime(b *bytes.Buffer, t time.Time, withDate bool) {
 
 // appendInt 以固定最小宽度写入十进制整数，高位补零（width<=0 时不补零）。
 func appendInt(b *bytes.Buffer, v, width int) {
-	var tmp [16]byte
+	var tmp [24]byte
+	if width < 0 {
+		width = 0
+	}
+	if width > len(tmp) {
+		width = len(tmp)
+	}
 	i := len(tmp)
 	neg := v < 0
+	var u uint64
 	if neg {
-		v = -v
+		u = uint64(-(v + 1)) + 1
+	} else {
+		u = uint64(v)
 	}
-	for v > 0 {
+	for u > 0 {
 		i--
-		tmp[i] = byte('0' + v%10)
-		v /= 10
+		tmp[i] = byte('0' + u%10)
+		u /= 10
 	}
 	if i == len(tmp) { // v == 0
 		i--
@@ -712,11 +896,14 @@ func (l *Log) writeConsole(e *logEntry) {
 	os.Stdout.Write(b.Bytes())
 }
 
-// flush 将缓冲区写入文件，必要时轮转。
+// flush 将缓冲区写入文件，必要时轮转；返回本次实际写入的日志记录数组，
+// 调用方需在解锁后通过 deliverReceipt 触发回执。
 // 调用方必须持有 l.mu。
-func (l *Log) flush() {
+func (l *Log) flush() []Record {
+	flushed := l.pending
+	l.pending = nil
 	if l.buf.Len() == 0 {
-		return
+		return flushed
 	}
 	n, err := l.file.Write(l.buf.Bytes())
 	if err != nil {
@@ -729,6 +916,7 @@ func (l *Log) flush() {
 	if !l.sub && l.size >= l.cfg.MaxSize {
 		l.rotate()
 	}
+	return flushed
 }
 
 // rotate 轮转当前日志文件：落盘 → 关闭 → 重命名 → 新建。
@@ -736,10 +924,14 @@ func (l *Log) flush() {
 func (l *Log) rotate() {
 	// 防御性落盘：确保所有缓冲数据写入旧文件后再关闭
 	if l.buf.Len() > 0 {
-		l.file.Write(l.buf.Bytes())
+		if _, err := l.file.Write(l.buf.Bytes()); err != nil {
+			fmt.Fprintf(os.Stderr, "log: rotate flush error: %v\n", err)
+		}
 		l.buf.Reset()
 	}
-	l.file.Close()
+	if err := l.file.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "log: rotate close error: %v\n", err)
+	}
 
 	// 纳秒时间戳避免同一毫秒内多次轮转的文件名冲突
 	now := time.Now()
@@ -783,36 +975,42 @@ func (l *Log) rotate() {
 	}
 }
 
-// compressTo 将 srcPath 压缩为 dstPath.gz 并删除原文件。
+// compressTo 将 srcPath 压缩为 dstPath 并删除原文件。
+// 先写入同目录临时文件再原子重命名，避免产生未完成的压缩文件。
 func compressTo(srcPath, dstPath string) {
-	os.MkdirAll(filepath.Dir(dstPath), 0755)
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "log: compress mkdir: %v\n", err)
+		return
+	}
 
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return
 	}
 
-	dst, err := os.Create(dstPath)
+	tmp, err := os.CreateTemp(dir, ".plog-*.tmp")
 	if err != nil {
 		src.Close()
 		return
 	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
 
-	gw := gzip.NewWriter(dst)
-	_, err = io.Copy(gw, src)
+	gw := gzip.NewWriter(tmp)
+	_, copyErr := io.Copy(gw, src)
 	src.Close() // 先关源文件，Windows 才能删除
-	if err != nil {
-		gw.Close()
-		dst.Close()
-		os.Remove(dstPath)
+	gzipErr := gw.Close()
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if copyErr != nil || gzipErr != nil || syncErr != nil || closeErr != nil {
 		return
 	}
-	gw.Flush()
-	gw.Close()
-	dst.Sync()
-	dst.Close()
-
-	os.Remove(srcPath)
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		fmt.Fprintf(os.Stderr, "log: compress rename: %v\n", err)
+		return
+	}
+	_ = os.Remove(srcPath)
 }
 
 // pruneOldBackups 清理 log 目录中的旧压缩日志，仅保留最近 MaxBackups 份。
@@ -844,29 +1042,45 @@ func (l *Log) pruneOldBackups() {
 	}
 }
 
-// sendEntry 非阻塞发送，channel 满时做一次重试，仍失败则丢弃。
+// sendEntry 非阻塞发送，channel 满时直接丢弃并回收条目。
 func (l *Log) sendEntry(e *logEntry) {
+	l.sendMu.RLock()
+	if atomic.LoadInt32(l.closed) == 1 {
+		l.sendMu.RUnlock()
+		l.putEntry(e)
+		return
+	}
 	select {
 	case l.ch <- e:
 	default:
 		// channel 满，丢弃（高并发保护）
-		l.pool.Put(e)
+		l.putEntry(e)
 	}
+	l.sendMu.RUnlock()
 }
 
-// log 是核心日志记录入口。
-func (l *Log) log(Level Level, format string, args ...any) {
+// log 是核心日志记录入口。args 以切片传入，避免与 printf 风格判断混淆。
+func (l *Log) log(Level Level, format string, args []any) {
 	if Level < l.cfg.MinLevel {
 		return
 	}
-	if atomic.LoadInt32(&l.closed) == 1 {
+	if atomic.LoadInt32(l.closed) == 1 {
 		return
 	}
 
-	// 构建消息
-	msg := fmt.Sprintf(format, args...)
+	var msg string
 	if format == "" {
-		msg = strings.TrimSpace(fmt.Sprint(args...))
+		if len(args) == 1 {
+			if s, ok := args[0].(string); ok {
+				msg = strings.TrimSpace(s)
+			} else {
+				msg = strings.TrimSpace(fmt.Sprint(args[0]))
+			}
+		} else {
+			msg = strings.TrimSpace(fmt.Sprint(args...))
+		}
+	} else {
+		msg = fmt.Sprintf(format, args...)
 	}
 
 	entry := l.pool.Get().(*logEntry)

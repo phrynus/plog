@@ -52,7 +52,11 @@ type Logger struct {
 //
 // 内部使用 tag 为 GORM 的子日志器，并关闭其 file:line，
 // 由适配器自行定位真正调用 SQL 的业务代码位置。
+// l 为 nil 时使用 plog.Default()。
 func New(l *plog.Log) *Logger {
+	if l == nil {
+		l = plog.Default()
+	}
 	sub := l.Sub("GORM", plog.WithFileLine(false))
 
 	return &Logger{
